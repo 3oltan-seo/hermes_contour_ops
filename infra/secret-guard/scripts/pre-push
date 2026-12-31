@@ -8,84 +8,79 @@
 #      быть личной почтой (gmail/yandex/и т.п.); допускается только noreply
 #      GitHub (<id>+<user>@users.noreply.github.com) или явно разрешённый домен.
 #
+# Сигнатура git pre-push: argv = (remote-name, remote-url); refs приходят ЧЕРЕЗ
+# STDIN строками "<local ref> <local sha> <remote ref> <remote sha>" (по одной на
+# пушаемую ветку). Диапазон берём из stdin, НЕ из $3.
+#
 # Установка:
 #   на конкретный репо:  ln -s <путь-к-хуку> .git/hooks/pre-push
 #   глобально на контур: git config --global core.hooksPath <каталог-хуков>
 #
-# Сторонние требования: только bash + python3 (stdlib), без gitleaks/trufflehog.
+# Сторонние требования: только bash (grep/sed/awk/mktemp), без gitleaks/trufflehog.
 
 set -uo pipefail
 
 # ---- конфиг (переопределяется Git-конфигом репо) ----
-# Ожидаемые адреса: noreply GitHub (по умолчанию) + локальный dev-домен.
-# Пустая строка ALLOWED_IDENTITY_DOMAINS = разрешён только noreply.
 ALLOWED_IDENTITY_DOMAINS="users.noreply.github.com"
-# Запрещённые личные-домены (блокируются всегда, независимо от allowlist).
-BLOCKED_IDENTITY_RE="(gmail\.com|ya\.ru|yandex\.ru|mail\.ru|icloud\.com|outlook\.com|hotmail\.com|protonmail\.com)"
+BLOCKED_IDENTITY_RE="(gmail\\.com|ya\\.ru|yandex\\.ru|mail\\.ru|icloud\\.com|outlook\\.com|hotmail\\.com|protonmail\\.com)"
 
-# Репо-локальное переопределение (опционально):
-#   git config secrets.allowedIdentityDomains "corp.example.com github.noreply..."
 CFG_ALLOWED=$(git config --get secrets.allowedIdentityDomains 2>/dev/null || true)
 if [ -n "$CFG_ALLOWED" ]; then
   ALLOWED_IDENTITY_DOMAINS="$CFG_ALLOWED"
 fi
 
-# ---- 1) IDENTITY GATE ----
-echo "[secret-guard] identity gate..."
-
-remote="$1"
-push_url="$2"
-
-# Коммиты, которые уходят в push: от remote/<branch> до HEAD.
-ref_range="$3"
-base_sha=""
-if echo "$ref_range" | grep -q '\.\.'; then
-  base_sha=$(echo "$ref_range" | cut -d. -f1)
+ALLOW_OVERRIDE=1
+CFG_OVERRIDE=$(git config --get secrets.allowOverride 2>/dev/null || true)
+if [ "$CFG_OVERRIDE" = "false" ]; then
+  ALLOW_OVERRIDE=0
 fi
 
-if [ -z "$base_sha" ] || [ "$base_sha" = "0000000000000000000000000000000000000000" ]; then
-  commits="HEAD"
-else
-  commits="$base_sha..HEAD"
-fi
+ZERO=0000000000000000000000000000000000000000
 
-bad_email=""
-while IFS= read -r line; do
-  email=$(echo "$line" | awk '{print $1}' | tr -d '<>')
-  if echo "$email" | grep -qE "$BLOCKED_IDENTITY_RE"; then
-    bad_email="$email"
-    break
+# ---- stdin: remote_sha..local_sha (может быть несколько строк) ----
+while read -r local_ref local_sha remote_ref remote_sha _rest; do
+  [ -z "$local_ref" ] && continue
+  remote_sha="${remote_sha:-$ZERO}"
+
+  if [ "$remote_sha" = "$ZERO" ]; then
+    commits="$local_sha"
+  else
+    commits="$remote_sha..$local_sha"
   fi
-  if [ -n "$ALLOWED_IDENTITY_DOMAINS" ]; then
-    ok=0
-    for d in $ALLOWED_IDENTITY_DOMAINS; do
-      case "$email" in
-        *"@$d") ok=1 ;;
-      esac
-    done
-    if [ "$ok" = "0" ]; then
-      bad_email="$email"
-      break
+
+  # ---- 1) IDENTITY GATE ----
+  echo "[secret-guard] identity gate: $commits"
+  while IFS= read -r line; do
+    email=$(echo "$line" | awk '{print $1}' | tr -d '<>')
+    if echo "$email" | grep -qE "$BLOCKED_IDENTITY_RE"; then
+      echo ""
+      echo "❌ [secret-guard] PUSH ЗАБЛОКИРОВАН — личная почта в истории коммитов: $email"
+      echo "   Допустимы только: $ALLOWED_IDENTITY_DOMAINS"
+      echo "   Исправь: git -C <repo> config user.email '<id>+<user>@users.noreply.github.com'"
+      echo "   и переоформи коммиты (утёкшая история чинится пересозданием репо)."
+      exit 1
     fi
-  fi
-done < <(git log --format='%ae %an' "$commits" 2>/dev/null)
+    if [ -n "$ALLOWED_IDENTITY_DOMAINS" ]; then
+      ok=0
+      for d in $ALLOWED_IDENTITY_DOMAINS; do
+        case "$email" in
+          *"@$d") ok=1 ;;
+        esac
+      done
+      if [ "$ok" = "0" ]; then
+        echo ""
+        echo "❌ [secret-guard] PUSH ЗАБЛОКИРОВАН — недопустимая почта в истории: $email"
+        echo "   Допустимы только: $ALLOWED_IDENTITY_DOMAINS"
+        exit 1
+      fi
+    fi
+  done < <(git log --format='%ae %an' "$commits" 2>/dev/null)
 
-if [ -n "$bad_email" ]; then
-  echo ""
-  echo "❌ [secret-guard] PUSH ЗАБЛОКИРОВАН — личная/недопустимая почта в истории коммитов:"
-  echo "   email: $bad_email"
-  echo "   Допустимы только: $ALLOWED_IDENTITY_DOMAINS"
-  echo "   Исправь: git -C <repo> config user.email '<id>+<user>@users.noreply.github.com'"
-  echo "   и переоформи коммиты (утёкшая история чинится пересозданием репо)."
-  exit 1
-fi
-echo "   ✓ identity: ок"
+  # ---- 2) SECRET SCAN ----
+  echo "[secret-guard] secret scan: $commits"
 
-# ---- 2) SECRET SCAN ----
-echo "[secret-guard] secret scan..."
-
-PATTERNS_FILE=$(mktemp)
-cat > "$PATTERNS_FILE" <<'EOF'
+  PATTERNS_FILE=$(mktemp)
+  cat > "$PATTERNS_FILE" <<'PAT'
 -----BEGIN [A-Z ]*PRIVATE KEY-----
 ghp_[A-Za-z0-9]{20,}
 gho_[A-Za-z0-9]{20,}
@@ -95,40 +90,40 @@ ASIA[0-9A-Z]{16}
 AIza[0-9A-Za-z_-]{30,}
 sk-[A-Za-z0-9]{20,}
 xox[baprs]-[A-Za-z0-9-]{10,}
-password\s*[:=]\s*["']?[^"'\s]{6,}
-api[_-]?key\s*[:=]\s*["']?[A-Za-z0-9]{16,}
-------------------------
+password[[:space:]]*[:=][[:space:]]*["']?[^"'[:space:]]{6,}
+api[_-]?key[[:space:]]*[:=][[:space:]]*["']?[A-Za-z0-9]{16,}
 100\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}
 192\.168\.[0-9]{1,3}\.[0-9]{1,3}
 10\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}
 ~/.hermes
 /Users/[^/]+/\.hermes
 \.ts\.net
-EOF
+PAT
 
-hits=$(
-  git diff "$base_sha" HEAD 2>/dev/null \
-  | grep -nE -f <(sed 's/[[:space:]]*$//' "$PATTERNS_FILE" | grep -v '^#' | grep -v '^$') 2>/dev/null
-)
-
-if [ -z "$hits" ] && git rev-list -n1 "$commits" >/dev/null 2>&1; then
+  # git grep / grep читают паттерны из ФАЙЛА (-f), а не из многострочной
+  # переменной — иначе первый «паттерн» трактуется как опция (rc 129).
   hits=$(
-    git -C "$PWD" grep -nE -f <(sed 's/[[:space:]]*$//' "$PATTERNS_FILE" | grep -v '^#' | grep -v '^$') "$commits" 2>/dev/null
+    if [ "$remote_sha" = "$ZERO" ]; then
+      git -C "$PWD" grep -nE -f "$PATTERNS_FILE" "$local_sha" -- . 2>/dev/null
+    else
+      git diff "$remote_sha" "$local_sha" 2>/dev/null \
+        | grep -nE -f "$PATTERNS_FILE" 2>/dev/null
+    fi
   )
-fi
+  rm -f "$PATTERNS_FILE"
 
-rm -f "$PATTERNS_FILE"
-
-if [ -n "$hits" ]; then
-  echo ""
-  echo "❌ [secret-guard] PUSH ЗАБЛОКИРОВАН — найдены секреты/привязки контура:"
-  echo "$hits" | head -30
-  echo ""
-  echo "   Это не шум: проверь каждое совпадение (ключ/токен/внутренний IP/путь ~/.hermes)."
-  echo "   Ложные плейсхолдеры (your-key, \${VAR}, env-имена без значений) — разбери вручную."
-  echo "   Временный обход (осознанный, только по вердикту владельца): git push --no-verify"
-  exit 1
-fi
-echo "   ✓ secret scan: чисто"
+  if [ -n "$hits" ]; then
+    echo ""
+    echo "❌ [secret-guard] PUSH ЗАБЛОКИРОВАН — найдены секреты/привязки контура:"
+    echo "$hits" | head -30
+    echo ""
+    echo "   Проверь каждое совпадение (ключ/токен/IP контура/путь ~/.hermes)."
+    if [ "$ALLOW_OVERRIDE" = "1" ]; then
+      echo "   Осознанный обход (по вердикту владельца): git push --no-verify"
+    fi
+    exit 1
+  fi
+  echo "   ✓ secret scan: чисто"
+done
 
 exit 0
