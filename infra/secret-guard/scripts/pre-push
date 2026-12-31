@@ -120,16 +120,31 @@ PAT
   # git grep / grep читают паттерны из ФАЙЛА (-f), а не из многострочной
   # переменной — иначе первый «паттерн» трактуется как опция (rc 129).
   #
-  # Фильтр исключений: совпадения в объявленных само-документирующихся путях
-  # (сам скилл secret-guard и его SKILL.md) вычитаются из находок.
+  # Сканируем ТОЛЬКО изменённые файлы диапазона, исключая self-doc пути
+  # (infra/secret-guard — инструмент объявляет собственные паттерны). Список
+  # файлов получаем ДО grep, потому что diff-вывод не несёт пути в строках находок.
   if [ "$remote_sha" = "$ZERO" ]; then
-    hits=$(git -C "$PWD" grep -nE -f "$PATTERNS_FILE" "$local_sha" -- . 2>/dev/null)
+    CHANGED=$(git -C "$PWD" ls-tree -r --name-only "$local_sha" 2>/dev/null)
   else
-    hits=$(git diff "$remote_sha" "$local_sha" 2>/dev/null | grep -nE -f "$PATTERNS_FILE" 2>/dev/null)
+    CHANGED=$(git diff --name-only "$remote_sha" "$local_sha" 2>/dev/null)
   fi
-  if [ -n "$EXCLUDE_RE" ] && [ -n "$hits" ]; then
-    hits=$(echo "$hits" | grep -vE "$EXCLUDE_RE" || true)
+  if [ -n "$EXCLUDE_RE" ]; then
+    CHANGED=$(echo "$CHANGED" | grep -vE "$EXCLUDE_RE" || true)
   fi
+
+  hits=""
+  for f in $CHANGED; do
+    [ -z "$f" ] && continue
+    if [ "$remote_sha" = "$ZERO" ]; then
+      content=$(git -C "$PWD" show "$local_sha:$f" 2>/dev/null)
+    else
+      content=$(git diff "$remote_sha" "$local_sha" -- "$f" 2>/dev/null)
+    fi
+    line_hits=$(echo "$content" | grep -nE -f "$PATTERNS_FILE" 2>/dev/null | sed "s#^#$f:#")
+    if [ -n "$line_hits" ]; then
+      hits="${hits}${line_hits}\n"
+    fi
+  done
   rm -f "$PATTERNS_FILE"
 
   if [ -n "$hits" ]; then
