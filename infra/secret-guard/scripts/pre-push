@@ -37,6 +37,23 @@ fi
 
 ZERO=0000000000000000000000000000000000000000
 
+# Репо-локальное исключение: пути, которые объявляют сами паттерны (документация
+# секрет-сканера) и потому легитимно содержат вхождения. По умолчанию исключается
+# каталог самого скилла `infra/secret-guard/`.
+#   git config secrets.excludePaths "infra/secret-guard docs/"
+CFG_EXCLUDE=$(git config --get secrets.excludePaths 2>/dev/null || true)
+EXCLUDE_PATHS="infra/secret-guard"
+if [ -n "$CFG_EXCLUDE" ]; then
+  EXCLUDE_PATHS="$CFG_EXCLUDE"
+fi
+
+build_exclude_re() {
+  # из списка путей (через пробел) строим ERE-альтернативу для grep -v
+  echo "$EXCLUDE_PATHS" | tr ' ' '\n' | grep -v '^$' \
+    | sed 's/[]\/$*.^[]/\\&/g' | paste -sd'|' -
+}
+EXCLUDE_RE=$(build_exclude_re)
+
 # ---- stdin: remote_sha..local_sha (может быть несколько строк) ----
 while read -r local_ref local_sha remote_ref remote_sha _rest; do
   [ -z "$local_ref" ] && continue
@@ -102,14 +119,17 @@ PAT
 
   # git grep / grep читают паттерны из ФАЙЛА (-f), а не из многострочной
   # переменной — иначе первый «паттерн» трактуется как опция (rc 129).
-  hits=$(
-    if [ "$remote_sha" = "$ZERO" ]; then
-      git -C "$PWD" grep -nE -f "$PATTERNS_FILE" "$local_sha" -- . 2>/dev/null
-    else
-      git diff "$remote_sha" "$local_sha" 2>/dev/null \
-        | grep -nE -f "$PATTERNS_FILE" 2>/dev/null
-    fi
-  )
+  #
+  # Фильтр исключений: совпадения в объявленных само-документирующихся путях
+  # (сам скилл secret-guard и его SKILL.md) вычитаются из находок.
+  if [ "$remote_sha" = "$ZERO" ]; then
+    hits=$(git -C "$PWD" grep -nE -f "$PATTERNS_FILE" "$local_sha" -- . 2>/dev/null)
+  else
+    hits=$(git diff "$remote_sha" "$local_sha" 2>/dev/null | grep -nE -f "$PATTERNS_FILE" 2>/dev/null)
+  fi
+  if [ -n "$EXCLUDE_RE" ] && [ -n "$hits" ]; then
+    hits=$(echo "$hits" | grep -vE "$EXCLUDE_RE" || true)
+  fi
   rm -f "$PATTERNS_FILE"
 
   if [ -n "$hits" ]; then
